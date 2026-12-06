@@ -20,7 +20,7 @@ DIRECTIVE = [
   r"^#\s*strictix:", r"nolint", r"no cover", r"@jsxImportSource", r"@jsxRuntime",
   r"^//\s*SAFETY", r"^---@", r"istanbul ignore", r"c8 ignore", r"v8 ignore", r"jscpd:ignore",
   r"noinspection", r"@flow", r"fallthrough", r"^//\s*@vitest-environment", r"rome-ignore",
-  r"@vite-ignore", r"webpackIgnore", r"turbopackIgnore", r"webpackChunkName", r"webpackMode",
+  r"@vite-ignore", r"webpack[A-Z][A-Za-z]*\s*:", r"turbopackIgnore",
   r"@jest-environment", r"Copyright \(c\)", r"Copyright \d{4}", r"Permission is hereby granted",
   r"Apache License", r"MIT License", r"Licensed under", r"@generated", r"DO NOT EDIT",
   r"^#\s*renovate:", r"^#\s*yamllint", r"^#\s*yaml-language-server", r"^#\s*editorconfig",
@@ -189,6 +189,8 @@ def scan_all(by_lang):
                 else: out[n["file"]].append(n)
     for lang in langs:
         for n in embedded(by_lang[lang], lang): out[n["file"]].append(n)
+    for f in by_lang.get("Zig", ()):
+        out[f] = zig_comments(f)
     for f, nodes in py_docs(by_lang.get("Python", ())).items():
         out[f].extend(nodes)
     for f, ns in list(out.items()):
@@ -233,6 +235,30 @@ def py_docs(files):
     return out
 
 EMBED = {"Html": [("JavaScript","script_element","js"), ("Css","style_element","css")]}
+
+def zig_comments(path):
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return []
+    out, i, n = [], 0, len(data)
+    while i < n:
+        c = data[i]
+        if c in (0x22, 0x27):
+            i += 1
+            while i < n and data[i] not in (c, 0x0a):
+                i += 2 if data[i] == 0x5c else 1
+            i += 1
+        elif c == 0x5c and data[i+1:i+2] == b"\\":
+            while i < n and data[i] != 0x0a: i += 1
+        elif c == 0x2f and data[i+1:i+2] == b"/":
+            s = i
+            while i < n and data[i] != 0x0a: i += 1
+            out.append({"file": path, "text": data[s:i].decode("utf-8", "replace"),
+                        "range": {"byteOffset": {"start": s, "end": i}}})
+        else:
+            i += 1
+    return out
 
 def embedded(files, lang):
     out = []
