@@ -214,12 +214,14 @@ def py_docs(files):
         starts, off, nodes = [0], 0, []
         for line in data.split(b"\n"):
             off += len(line) + 1; starts.append(off)
+        reads_doc = any(isinstance(x, ast.Name) and x.id == "__doc__" for x in ast.walk(tree))
         stack = [tree]
         while stack:
             n = stack.pop()
             if not isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)): continue
             stack.extend(ast.iter_child_nodes(n))
             if not n.body: continue
+            if isinstance(n, ast.Module) and reads_doc: continue
             d = n.body[0]
             if not (isinstance(d, ast.Expr) and isinstance(d.value, ast.Constant) and isinstance(d.value.value, str)): continue
             s = starts[d.lineno - 1] + d.col_offset
