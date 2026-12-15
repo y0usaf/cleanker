@@ -472,16 +472,6 @@ def corpus(top, files, blobs=None):
             with open(p, "rb") as fh: parts.append(fh.read())
         except OSError: continue
     return b"\n".join(parts)
-    parts = []
-    for f in files:
-        if f.lower().endswith((".md",".mdx")): continue
-        if any(x in SKIP_DIRS for x in f.split("/")): continue
-        p = os.path.join(top, f)
-        try:
-            if os.path.islink(p) or os.path.getsize(p) > 2_000_000: continue
-            with open(p, "rb") as fh: parts.append(fh.read())
-        except OSError: continue
-    return b"\n".join(parts)
 
 def refs_in(top, rel, files=None, blob=None):
     base = os.path.basename(rel)
