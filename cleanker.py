@@ -1185,13 +1185,24 @@ def default_scope(root):
 def staged(repo):
     return [f for f in git(repo,"diff","--cached","--name-only","--diff-filter=ACMR","-z").stdout.split("\0") if f]
 
-def added_lines(repo, path):
-    out = git(repo,"diff","--cached","-U0","-M","--",path).stdout
+def diff_added_lines(out):
     lines = set()
     for m in re.finditer(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", out, re.M):
         start = int(m.group(1)); count = int(m.group(2) or 1)
         lines.update(range(start, start + count))
     return lines
+
+def added_lines(repo, path):
+    return diff_added_lines(git(repo,"diff","--cached","-U0","-M","--",path).stdout)
+
+def commit_added_lines(repo, path, bases, sha):
+    lines = set()
+    for base in bases:
+        lines |= diff_added_lines(git(repo,"diff","-U0","-M","%s..%s" % (base, sha), "--", path).stdout)
+    return lines
+
+def in_repo(repo, rev, path):
+    return git(repo,"cat-file","-e","%s:%s" % (rev, path)).returncode == 0
 
 def ignored(patterns, path):
     return any(fnmatch.fnmatch(path, pat) or path.startswith(pat.rstrip("/") + "/") for pat in patterns)
@@ -1218,6 +1229,23 @@ def policy_reason(repo):
     if local.returncode == 0:
         on = local.stdout.strip().lower() in {"true","1","yes","on"}
         return "explicit on" if on else "explicit off"
+    sweep = git(repo,"config","--local","--bool","--get","cleanker.sweep")
+    if sweep.returncode == 0 and sweep.stdout.strip().lower() == "true":
+        return "explicit sweep on"
+    top = git(repo,"rev-parse","--show-toplevel").stdout.strip() or os.path.abspath(repo)
+    top = os.path.realpath(top)
+    dev = os.path.realpath(os.path.expanduser("~/dev"))
+    for sub in ("contributing","ref","archive"):
+        root = os.path.join(dev, sub)
+        if top == root or top.startswith(root + os.sep):
+            return ""
+    if git(repo,"remote","get-url","upstream").returncode == 0:
+        return ""
+    roots = git(repo,"log","--max-parents=0","--format=%an%x00%ae","HEAD")
+    if roots.returncode == 0 and roots.stdout.strip():
+        for rec in roots.stdout.strip().splitlines():
+            if "y0usaf" not in rec.lower():
+                return ""
     owners = setting(repo,"cleanker.owners").replace(",", " ").split()
     if owners:
         owner = remote_owner(repo)
@@ -1268,17 +1296,23 @@ def pre_push() -> int:
     if os.environ.get("CLEANKER_SKIP") == "1": return 0
     empty = git(top,"hash-object","-t","tree","/dev/null").stdout.strip()
     by_sha = collections.defaultdict(set)
+    bases = {}
     for line in sys.stdin.read().splitlines():
         parts = line.split()
         if len(parts) < 4: continue
         local_sha, remote_sha = parts[1], parts[3]
         if set(local_sha) == {"0"}: continue
         if set(remote_sha) != {"0"}:
+            base_list = [remote_sha]
             out = git(top,"diff","--name-only","-z","%s..%s" % (remote_sha, local_sha)).stdout
         elif git(top,"for-each-ref","--count=1","refs/remotes").stdout.strip():
+            revs = git(top,"rev-list","--boundary",local_sha,"--not","--remotes").stdout.split()
+            base_list = [x[1:] for x in revs if x.startswith("-")] or [empty]
             out = git(top,"log","--format=","--name-only","-z",local_sha,"--not","--remotes").stdout
         else:
+            base_list = [empty]
             out = git(top,"diff","--name-only","-z","%s..%s" % (empty, local_sha)).stdout
+        bases[local_sha] = base_list
         for f in out.split("\0"):
             f = f.strip("\n")
             if f: by_sha[local_sha].add(f)
@@ -1292,6 +1326,11 @@ def pre_push() -> int:
             entries = tree_entries(top, local_sha)
             files = sorted(f for f in changed if f in entries and not ignored(patterns, f) and not any(x in SKIP_DIRS for x in f.split("/")))
             if not files: continue
+            added_cache = {}
+            def added_for(path, _sha=local_sha, _bases=bases[local_sha]):
+                if path not in added_cache:
+                    added_cache[path] = commit_added_lines(top, path, _bases, _sha)
+                return added_cache[path]
             md = [f for f in files if f.lower().endswith((".md",".mdx")) and md_policy(f) == "drop"]
             want = {entries[f][0] for f in files if not f.lower().endswith((".md",".mdx")) and (LANG_OF_EXT.get(ext_of(f)) or (check_tests and (test_candidate(f) or ext_of(f) in {"rs","py","zig"})))}
             need_tree = bool(md or check_tests)
@@ -1323,12 +1362,22 @@ def pre_push() -> int:
             for tmp, nodes in nodes_by_file.items():
                 f = tmp_of.get(tmp)
                 if not f: continue
+                added = added_for(f)
+                if not added: continue
+                data = raw_oids[entries[f][0]]
                 for n in nodes:
                     if classified(n["text"]) == "keep": continue
+                    line = data.count(b"\n", 0, n["range"]["byteOffset"]["start"]) + 1
+                    if line not in added: continue
                     bad.append((f, n["text"].strip().splitlines()[0][:60]))
             if md:
                 hay = corpus(top, list(tree_blobs.keys()), blobs=tree_blobs)
                 for m in md:
+                    added = added_for(m)
+                    if not added: continue
+                    blob = raw_oids.get(entries[m][0], b"")
+                    lines = blob.decode("utf-8", "ignore").split("\n")
+                    if not any(i - 1 < len(lines) and lines[i-1].strip() for i in added): continue
                     if refs_in(top, m, blob=hay): continue
                     bad.append((m, "unreferenced prose"))
             if check_tests:
@@ -1338,13 +1387,18 @@ def pre_push() -> int:
                 for f in files:
                     oid = entries[f][0]
                     if oid not in raw_oids: continue
+                    added = added_for(f)
+                    if not added: continue
                     text = raw_oids[oid].decode("utf-8", "ignore")
                     if test_candidate(f):
-                        if classify_test(f, text, names, fmap)[0] == "unit":
+                        if classify_test(f, text, names, fmap)[0] != "unit": continue
+                        spans = test_spans(f, text)
+                        newer = not any(in_repo(top, b, f) for b in bases[local_sha])
+                        if newer or any(any(i + 1 in added for i in range(s["start"], s["end"] + 1)) for s in spans):
                             bad.append((f, "unit test (cleanker.strip-tests)"))
                         continue
                     if ext_of(f) not in {"rs","py","zig"} or e2e_named(f): continue
-                    if any(unit_proven(f, s["text"], fmap) for s in test_spans(f, text)):
+                    if any(unit_proven(f, s["text"], fmap) and any(i + 1 in added for i in range(s["start"], s["end"] + 1)) for s in test_spans(f, text)):
                         bad.append((f, "in-file unit test (cleanker.strip-tests)"))
     finally:
         for tmp in tmps:
@@ -1395,13 +1449,19 @@ def hook() -> int:
     by_lang = collections.defaultdict(list)
     for f, (lang, data, tmp) in blobs.items(): by_lang[lang].append(tmp)
     nodes_by_file, _, _ = scan_all(by_lang)
+    added_cache = {}
+    def added_set(path):
+        if path not in added_cache:
+            added_cache[path] = added_lines(top, path)
+        return added_cache[path]
     for tmp, found in nodes_by_file.items():
         f = tmp_of.get(tmp)
         if not f: continue
+        added = added_set(f)
         for n in found:
             if classified(n["text"]) == "keep": continue
             line = blobs[f][1].count(b"\n", 0, n["range"]["byteOffset"]["start"]) + 1
-            if line in added_lines(top, f):
+            if line in added:
                 bad.append((f, line, n["text"].strip().splitlines()[0][:70]))
     if tests_on(top):
         names = project_names(top)
@@ -1419,7 +1479,7 @@ def hook() -> int:
         for f, (lang, data, tmp) in blobs.items():
             if e2e_named(f) or test_candidate(f): continue
             text = data.decode("utf-8", "ignore")
-            added = added_lines(top, f)
+            added = added_set(f)
             hit = 0
             for s in test_spans(f, text):
                 if not unit_proven(f, s["text"], fmap): continue
