@@ -59,7 +59,7 @@ DIRECTIVE = [
   r"@(?:type|typedef|template|satisfies|callback|enum|import|overload)\b", r"@(?:param|returns?)\s*\{",
   r"^//\s*@(name|namespace|version|description|author|license|match|exclude-match|include|exclude|grant|connect|require|resource|icon|run-at|noframes|inject-into|sandbox|unwrap|downloadURL|updateURL|homepageURL|supportURL)(:[\w-]+)?(\s|$)",
   r"^#\s*ruff:", r"clippy::", r"rustfmt::|^//\s*rustfmt", r"^#(?:version|pragma|extension|define)\b",
-  r"^#\s*(?:syntax|escape|check)=", r"--!\s*(?:strict|native|nocheck)\b",
+  r"^#\s*(?:syntax|escape|check)=", r"--!\s*(?:strict|native|nocheck)\b", r"^;\s*recipe-fp\b",
 ]
 KEEP_MD = [r"^README(\.|$)", r"^README$", r"^AGENTS\.md$"]
 LEGAL_MD = [r"^LICEN[CS]E", r"^NOTICE", r"^PROVENANCE", r"^THIRD_PARTY"]
