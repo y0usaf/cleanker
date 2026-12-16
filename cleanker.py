@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse, ast, bisect, collections, fnmatch, functools, json, os, re, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 SKIP_DIRS = {".git","node_modules","target","dist","build","result",".direnv","vendor","ref","corpus",
              "third_party","uv-cache",".venv","venv",".cache",".dioxus","engine-reference","subprojects"}
@@ -8,10 +9,39 @@ LANG_OF_EXT = {"py":"Python","pyi":"Python","rs":"Rust","ts":"TypeScript","tsx":
   "jsx":"JavaScript","mjs":"JavaScript","cjs":"JavaScript","go":"Go","nix":"Nix","lua":"Lua","c":"C","h":"C",
   "cpp":"Cpp","cc":"Cpp","hpp":"Cpp","cxx":"Cpp","cs":"CSharp","zig":"Zig","sh":"Bash","bash":"Bash","rb":"Ruby",
   "swift":"Swift","kt":"Kotlin","java":"Java","scala":"Scala","ex":"Elixir","exs":"Elixir","hs":"Haskell","php":"Php","dart":"Dart",
-  "css":"Css","html":"Html","htm":"Html","yml":"Yaml","yaml":"Yaml"}
+  "css":"Css","html":"Html","htm":"Html","yml":"Yaml","yaml":"Yaml",
+  "luin":"Lisp","lisp":"Lisp","lsp":"Lisp","scm":"Lisp","clj":"Lisp","cljs":"Lisp","el":"Lisp",
+  "luau":"Luau","toml":"Toml","glsl":"Glsl","vert":"Glsl","frag":"Glsl","comp":"Glsl","geom":"Glsl",
+  "tesc":"Glsl","tese":"Glsl","wgsl":"Wgsl","ps1":"PowerShell","psm1":"PowerShell","psd1":"PowerShell",
+  "sql":"Sql","zsh":"Zsh","fish":"Fish","scss":"Scss","xml":"Xml","proto":"Proto","mk":"Makefile",
+  "dockerfile":"Dockerfile","tf":"Hcl","hcl":"Hcl","jsonc":"Jsonc"}
+BASENAME_LANG = {"makefile":"Makefile","dockerfile":"Dockerfile"}
 KINDS = {"Rust":["line_comment","block_comment"],"Java":["line_comment","block_comment"],
          "Kotlin":["line_comment","multiline_comment"],"Swift":["comment","multiline_comment"],
-         "Scala":["comment","block_comment"],"Dart":["comment","block_comment"]}
+         "Scala":["comment","block_comment"],"Dart":["comment"]}
+LEX = {
+  "Lisp": {"line": (b";",), "blocks": ((b"#|", b"|#", True),), "strings": ((b'"', b'"', b"\\", False, True),), "char": (b"#\\",)},
+  "Luau": {"line": (b"--",), "strings": ((b'"', b'"', b"\\", False, True), (b"'", b"'", b"\\", False, True), (b"`", b"`", b"\\", False, True)), "long_bracket": True},
+  "Toml": {"line": (b"#",), "strings": ((b'"""', b'"""', b"\\", False, True), (b"'''", b"'''", b"", False, True), (b'"', b'"', b"\\", False, False), (b"'", b"'", b"", False, False))},
+  "Glsl": {"line": (b"//",), "blocks": ((b"/*", b"*/", False),), "strings": ((b'"', b'"', b"\\", False, False),)},
+  "Wgsl": {"line": (b"//",), "blocks": ((b"/*", b"*/", True),), "strings": ((b'"', b'"', b"\\", False, False),)},
+  "PowerShell": {"line": (b"#",), "blocks": ((b"<#", b"#>", False),), "strings": ((b'"', b'"', b"`", False, True), (b"'", b"'", b"", True, True)), "here": ((b"@'", b"'@"), (b'@"', b'"@'))},
+  "Sql": {"line": (b"--",), "blocks": ((b"/*", b"*/", False),), "strings": ((b"'", b"'", b"", True, True), (b'"', b'"', b"", True, True)), "dollar": True},
+  "Zsh": {"line": (b"#",), "strings": ((b"$'", b"'", b"\\", False, True), (b'"', b'"', b"\\", False, True), (b"'", b"'", b"", False, True)), "hash_word": True, "heredoc": True},
+  "Fish": {"line": (b"#",), "strings": ((b'"', b'"', b"\\", False, True), (b"'", b"'", b"\\", False, True)), "hash_word": True, "heredoc": True},
+  "Scss": {"line": (b"//",), "blocks": ((b"/*", b"*/", False),), "strings": ((b'"', b'"', b"\\", False, True), (b"'", b"'", b"\\", False, True)), "url": True},
+  "Xml": {"blocks": ((b"<!--", b"-->", False),), "cdata": (b"<![CDATA[", b"]]>")},
+  "Proto": {"line": (b"//",), "blocks": ((b"/*", b"*/", False),), "strings": ((b'"', b'"', b"\\", False, False), (b"'", b"'", b"\\", False, False))},
+  "Makefile": {"line": (b"#",), "strings": ((b'"', b'"', b"\\", False, False), (b"'", b"'", b"\\", False, False)), "tabs_recipe": True, "escape": b"\\"},
+  "Dockerfile": {"line": (b"#",), "line_start_only": True},
+  "Hcl": {"line": (b"#", b"//"), "blocks": ((b"/*", b"*/", False),), "strings": ((b'"', b'"', b"\\", False, False),), "heredoc": True},
+  "Jsonc": {"line": (b"//",), "blocks": ((b"/*", b"*/", False),), "strings": ((b'"', b'"', b"\\", False, False),)},
+  "Zig": {"line": (b"//",), "strings": ((b'"', b'"', b"\\", False, True), (b"'", b"'", b"\\", False, True)), "line_strings": (b"\\\\",)},
+}
+SG_LANGS = set(LANG_OF_EXT.values()) - set(LEX)
+def lang_of(rel):
+    base = rel.rsplit("/",1)[-1]
+    return BASENAME_LANG.get(base.lower()) or LANG_OF_EXT.get(ext_of(rel))
 DIRECTIVE = [
   r"^#!", r"^//go:", r"^//\+build", r"^#\s*type:", r"^#\s*noqa", r"^#\s*fmt:", r"^#\s*isort:",
   r"^#\s*pyright:", r"^#\s*mypy:", r"coding[:=]", r"^#\s*pylint:", r"^#\s*pragma:",
@@ -28,6 +58,8 @@ DIRECTIVE = [
   r"<!--#include", r"<!--\s*keep", r"^//\s*==/?UserScript==",
   r"@(?:type|typedef|template|satisfies|callback|enum|import|overload)\b", r"@(?:param|returns?)\s*\{",
   r"^//\s*@(name|namespace|version|description|author|license|match|exclude-match|include|exclude|grant|connect|require|resource|icon|run-at|noframes|inject-into|sandbox|unwrap|downloadURL|updateURL|homepageURL|supportURL)(:[\w-]+)?(\s|$)",
+  r"^#\s*ruff:", r"clippy::", r"rustfmt::|^//\s*rustfmt", r"^#(?:version|pragma|extension|define)\b",
+  r"^#\s*(?:syntax|escape|check)=", r"--!\s*(?:strict|native|nocheck)\b",
 ]
 KEEP_MD = [r"^README(\.|$)", r"^README$", r"^AGENTS\.md$"]
 LEGAL_MD = [r"^LICEN[CS]E", r"^NOTICE", r"^PROVENANCE", r"^THIRD_PARTY"]
@@ -58,9 +90,19 @@ def sh(args, **kw):
 def git(repo, *args):
     return sh(["git","-C",repo,*args])
 
+@functools.lru_cache(maxsize=512)
 def common_dir(repo):
     p = git(repo,"rev-parse","--path-format=absolute","--git-common-dir")
     return p.stdout.strip() or repo
+
+@functools.lru_cache(maxsize=512)
+def remotes(repo):
+    out = {}
+    for line in git(repo,"remote","-v").stdout.splitlines():
+        if "\t" not in line: continue
+        name, right = line.split("\t",1)
+        out.setdefault(name.strip(), right.split(" (",1)[0])
+    return out
 
 def discover(root):
     gitdirs = [x for x in sh(["find",root,"-maxdepth","6","-name",".git","-not","-path","*/.git/*","-print0"]).stdout.split("\0") if x]
@@ -76,7 +118,7 @@ def discover(root):
         members.sort(key=lambda x: (os.path.isdir(os.path.join(x[0], ".git")) is False,
                                     x[1].startswith("sandbox/"), len(x[1])))
         d, rel = members[0]
-        remote = git(d,"remote","get-url","origin").stdout.strip()
+        remote = remotes(d).get("origin","")
         m = re.search(r"[:/]([^/:]+)/([^/]+?)(?:\.git)?$", remote)
         owner = m.group(1) if m else ""
         repos.append({"path":d,"common":cd,"remote":remote,"owner":owner,
@@ -85,16 +127,17 @@ def discover(root):
                       "owned": owner in OWN_OWNERS or (owner == "" and rel.split(os.sep)[0] in {"developing","maintaining"})})
     return repos
 
+@functools.lru_cache(maxsize=256)
 def tracked(repo):
     p = git(repo,"ls-files","-z","--cached","--others","--exclude-standard")
-    return [f for f in p.stdout.split("\0") if f]
+    return tuple(f for f in p.stdout.split("\0") if f)
 
 def lang_files(repo, exclude=()):
     out = collections.defaultdict(list)
     for rel in tracked(repo):
         if any(part in SKIP_DIRS for part in rel.split("/")): continue
         if exclude and ignored(exclude, rel): continue
-        l = LANG_OF_EXT.get(ext_of(rel))
+        l = lang_of(rel)
         if l: out[l].append(os.path.join(repo,rel))
     return out
 
@@ -113,14 +156,16 @@ def chunks(files, limit=800, budget=400_000):
         batch.append(f); size += len(f) + 1
     if batch: yield batch
 
-def scan(files, lang, kinds=None, inside=None):
-    if not files: return []
-    out = []
-    for part in chunks(files):
-        out.extend(scan_chunk(part, lang, kinds, inside))
-    return out
+def worker_count():
+    return max(1, min(8, os.cpu_count() or 4))
 
 def json_nodes(stdout):
+    if not stdout.strip(): return []
+    try:
+        data = json.loads(stdout)
+        if isinstance(data, list): return data
+    except ValueError:
+        pass
     out = []
     for line in stdout.splitlines():
         if '"ruleId"' in line:
@@ -129,64 +174,254 @@ def json_nodes(stdout):
     return out
 
 def scan_chunk(files, lang, kinds=None, inside=None):
-    p = sh([ag(),"scan","--inline-rules",rule(lang,kinds,inside),"--json=stream",*files])
+    if not files: return []
+    p = sh([ag(),"scan","--inline-rules",rule(lang,kinds,inside),"--json=compact",*files])
     if p.returncode != 0 and not p.stdout.strip():
         print("cleanker: ast-grep failed for %s (%s)" % (lang, (p.stderr or "").strip().splitlines()[:1]), file=sys.stderr)
     return json_nodes(p.stdout)
 
-def scan_all(by_lang):
-    langs = [k for k, v in by_lang.items() if v]
-    out = collections.defaultdict(list)
-    errs = collections.Counter()
-    containers = collections.defaultdict(list)
-    if not langs: return out, errs, containers
-    file_lang = {}
-    files = []
-    for lang in langs:
-        for f in by_lang[lang]:
-            file_lang[f] = lang
-            files.append(f)
+def scan(files, lang, kinds=None, inside=None):
+    if not files: return []
+    out = []
     for part in chunks(files):
-        part_langs = []
-        for f in part:
-            l = file_lang[f]
-            if l not in part_langs: part_langs.append(l)
-        rules = []
-        for lang in part_langs:
-            rules.append(rule(lang, rid="c_" + lang))
-            rules.append("id: e_%s\nlanguage: %s\nrule:\n  kind: ERROR\n" % (lang, lang))
-            if lang == "Tsx":
-                rules.append("id: j_%s\nlanguage: %s\nrule:\n  kind: jsx_expression\n" % (lang, lang))
-        p = sh([ag(),"scan","--inline-rules","\n---\n".join(rules),"--json=stream",*part])
-        if p.returncode != 0 and not p.stdout.strip():
-            by_part = collections.defaultdict(list)
-            for f in part: by_part[file_lang[f]].append(f)
-            for lang in part_langs:
-                for n in scan(by_part[lang], lang): out[n["file"]].append(n)
-                for n in scan(by_part[lang], lang, ["ERROR"]): errs[n["file"]] += 1
-                if lang == "Tsx":
-                    for c in scan(by_part[lang], lang, ["jsx_expression"]): containers[c["file"]].append(c)
-        else:
-            for n in json_nodes(p.stdout):
-                rid = n["ruleId"]
-                if rid.startswith("e_"): errs[n["file"]] += 1
-                elif rid.startswith("j_"): containers[n["file"]].append(n)
-                else: out[n["file"]].append(n)
-    for lang in langs:
-        for n in embedded(by_lang[lang], lang): out[n["file"]].append(n)
-    for f in by_lang.get("Zig", ()):
-        out[f] = zig_comments(f)
-    for f, nodes in py_docs(by_lang.get("Python", ())).items():
-        out[f].extend(nodes)
-    for f, ns in out.items():
-        seen, dedup = set(), []
-        for n in sorted(ns, key=lambda x: (x["range"]["byteOffset"]["start"], -x["range"]["byteOffset"]["end"], 0 if x.get("doc") else 1)):
-            span = (n["range"]["byteOffset"]["start"], n["range"]["byteOffset"]["end"])
-            if span in seen: continue
-            seen.add(span)
-            dedup.append(n)
-        out[f] = dedup
-    return out, errs, containers
+        out.extend(scan_chunk(part, lang, kinds, inside))
+    return out
+
+def lex_node(path, data, s, e):
+    return {"file": path, "text": data[s:e].decode("utf-8", "replace"),
+            "range": {"byteOffset": {"start": s, "end": e}}}
+
+def long_bracket(data, i):
+    if i >= len(data) or data[i] != 91: return None
+    j = i + 1
+    while j < len(data) and data[j] == 61: j += 1
+    if j < len(data) and data[j] == 91: return j - i - 1, j + 1
+    return None
+
+def skip_long(data, level, start):
+    close = b"]" + b"=" * level + b"]"
+    k = data.find(close, start)
+    return len(data) if k < 0 else k + len(close)
+
+def skip_block(data, i, op, cl, nested):
+    n = len(data); j = i + len(op); depth = 1
+    while j < n:
+        if nested and data.startswith(op, j):
+            depth += 1; j += len(op); continue
+        if data.startswith(cl, j):
+            depth -= 1; j += len(cl)
+            if depth == 0: return j
+            continue
+        j += 1
+    return n
+
+def skip_string(data, i, op, cl, esc, dbl, multi):
+    n = len(data); j = i + len(op)
+    while j < n:
+        c = data[j]
+        if not multi and c in (10, 13): return j
+        if esc and data.startswith(esc, j):
+            j += len(esc) + 1; continue
+        if data.startswith(cl, j):
+            if dbl and data.startswith(cl, j + len(cl)):
+                j += 2 * len(cl); continue
+            if len(cl) == 3 and cl[0] == cl[1] == cl[2]:
+                while j < n and data[j] == cl[0]: j += 1
+                return j
+            return j + len(cl)
+        j += 1
+    return n
+
+def skip_here(data, i, op, cl):
+    n = len(data); j = i + len(op)
+    if j < n and data[j] == 13: j += 1
+    if j >= n or data[j] != 10: return None
+    line = j + 1
+    while line <= n:
+        if data.startswith(cl, line): return line + len(cl)
+        nl = data.find(b"\n", line)
+        if nl < 0: return n
+        line = nl + 1
+    return n
+
+def skip_heredoc(data, i):
+    n = len(data); j = i + 2; strip_tabs = False
+    if j < n and data[j] == 45: strip_tabs = True; j += 1
+    k = j
+    while k < n and data[k] not in (10, 13, 32, 9): k += 1
+    marker = data[j:k]
+    if not marker: return None
+    if len(marker) >= 2 and marker[:1] in (39, 34) and marker[-1:] == marker[:1]:
+        marker = marker[1:-1]
+    if not marker or any(ch in marker for ch in (10, 13, 32, 9, 39, 34)): return None
+    if data.find(b"\n", k) < 0: return None
+    line = data.find(b"\n", k) + 1
+    while line <= n:
+        end = data.find(b"\n", line)
+        eol = n if end < 0 else end
+        content = data[line:eol]
+        if content.endswith(b"\r"): content = content[:-1]
+        cand = content.lstrip(b" \t") if strip_tabs else content
+        if cand == marker: return line + len(content)
+        if end < 0: break
+        line = end + 1
+    return n
+
+def skip_parens(data, i):
+    n = len(data); j = i; depth = 0
+    while j < n:
+        c = data[j]
+        if c in (34, 39):
+            q = c; j += 1
+            while j < n and data[j] != q:
+                j += 2 if data[j] == 92 else 1
+            j += 1; continue
+        if c == 40: depth += 1
+        elif c == 41:
+            depth -= 1
+            if depth == 0: return j + 1
+        j += 1
+    return n
+
+def dollar_tag(data, i):
+    n = len(data); j = i + 1
+    if j < n and data[j] == 36: return j + 1
+    if j >= n or not (data[j] == 95 or 65 <= data[j] <= 90 or 97 <= data[j] <= 122): return None
+    j += 1
+    while j < n and (data[j] == 95 or 48 <= data[j] <= 57 or 65 <= data[j] <= 90 or 97 <= data[j] <= 122): j += 1
+    if j < n and data[j] == 36: return j + 1
+    return None
+
+def _build_lex_meta(cfg):
+    markers = tuple(cfg.get("line", ())) + tuple(op for op, _, _ in cfg.get("blocks", ()))
+    first = set()
+    for m in markers: first.add(m[0])
+    for op, _, _, _, _ in cfg.get("strings", ()): first.add(op[0])
+    for op, _ in cfg.get("here", ()): first.add(op[0])
+    for ch in cfg.get("char", ()): first.add(ch[0])
+    for ls in cfg.get("line_strings", ()): first.add(ls[0])
+    if cfg.get("escape"): first.add(cfg["escape"][0])
+    if cfg.get("cdata"): first.add(cfg["cdata"][0][0])
+    if cfg.get("heredoc"): first.add(60)
+    if cfg.get("long_bracket"): first.add(91)
+    if cfg.get("dollar"): first.add(36)
+    if cfg.get("url"): first.update((85, 117))
+    if cfg.get("tabs_recipe"): first.add(9)
+    jump = re.compile(b"[" + re.escape(bytes(sorted(first))) + b"]") if first else None
+    return markers, jump
+
+LEX_META = {k: _build_lex_meta(v) for k, v in LEX.items()}
+
+def lex_data(data, cfg, path, meta=None):
+    markers, jump = meta if meta is not None else _build_lex_meta(cfg)
+    if not markers or not any(m in data for m in markers): return []
+    out = []; n = len(data); i = 0
+    line_pref = cfg.get("line", ())
+    blocks = cfg.get("blocks", ())
+    strings = cfg.get("strings", ())
+    here = cfg.get("here", ())
+    chars = cfg.get("char", ())
+    line_strings = cfg.get("line_strings", ())
+    escape = cfg.get("escape")
+    tabs_recipe = cfg.get("tabs_recipe")
+    line_start_only = cfg.get("line_start_only")
+    hash_word = cfg.get("hash_word")
+    boundary = b" \t\r\n;|&()<>`"
+    cdata = cfg.get("cdata")
+    recipe_cont = False
+    while i < n:
+        if not recipe_cont and jump is not None:
+            m = jump.search(data, i)
+            if not m: break
+            i = m.start()
+        c = data[i]
+        if tabs_recipe and (recipe_cont or (c == 9 and (i == 0 or data[i-1] == 10))):
+            nl = data.find(b"\n", i)
+            end = n if nl < 0 else nl
+            tail = end - 1 if end > i and data[end-1] == 13 else end
+            recipe_cont = tail > i and data[tail-1] == 92
+            if nl < 0: break
+            i = nl + 1; continue
+        if cfg.get("heredoc") and data.startswith(b"<<", i) and data[i+2:i+3] != b"<":
+            h = skip_heredoc(data, i)
+            if h is not None: i = h; continue
+        if here:
+            hit = False
+            for op, cl in here:
+                if data.startswith(op, i):
+                    h = skip_here(data, i, op, cl)
+                    if h is not None:
+                        i = h; hit = True; break
+            if hit: continue
+        if chars:
+            hit = False
+            for p in chars:
+                if data.startswith(p, i):
+                    i += len(p) + (1 if i + len(p) < n else 0); hit = True; break
+            if hit: continue
+        if line_strings:
+            hit = False
+            for p in line_strings:
+                if data.startswith(p, i):
+                    nl = data.find(b"\n", i)
+                    i = n if nl < 0 else nl; hit = True; break
+            if hit: continue
+        if cfg.get("long_bracket") and data.startswith(b"--", i):
+            lb = long_bracket(data, i + 2)
+            if lb is not None:
+                s = i; i = skip_long(data, lb[0], lb[1])
+                out.append(lex_node(path, data, s, i)); continue
+        if cfg.get("long_bracket") and c == 91:
+            lb = long_bracket(data, i)
+            if lb is not None:
+                i = skip_long(data, lb[0], lb[1]); continue
+        if cdata and data.startswith(cdata[0], i):
+            k = data.find(cdata[1], i + len(cdata[0]))
+            i = n if k < 0 else k + len(cdata[1]); continue
+        if cfg.get("dollar") and c == 36:
+            te = dollar_tag(data, i)
+            if te is not None:
+                tag = data[i:te]
+                k = data.find(tag, te)
+                i = n if k < 0 else k + len(tag); continue
+        if cfg.get("url") and (c in (85, 117)) and data[i:i+4].lower() == b"url(":
+            i = skip_parens(data, i + 3); continue
+        if escape and data.startswith(escape, i):
+            i += len(escape) + 1; continue
+        if strings:
+            hit = False
+            for op, cl, esc, dbl, multi in strings:
+                if data.startswith(op, i):
+                    i = skip_string(data, i, op, cl, esc, dbl, multi); hit = True; break
+            if hit: continue
+        if blocks:
+            hit = False
+            for op, cl, nested in blocks:
+                if data.startswith(op, i):
+                    s = i; i = skip_block(data, i, op, cl, nested)
+                    out.append(lex_node(path, data, s, i)); hit = True; break
+            if hit: continue
+        if line_pref:
+            hit = False
+            for p in line_pref:
+                if not data.startswith(p, i): continue
+                if line_start_only:
+                    bol = data.rfind(b"\n", 0, i) + 1
+                    if data[bol:i].strip(b" \t\r"): continue
+                if hash_word and p == b"#" and i > 0 and data[i-1] not in boundary: continue
+                nl = data.find(b"\n", i + len(p))
+                j = n if nl < 0 else (nl - 1 if nl > i + len(p) and data[nl-1] == 13 else nl)
+                out.append(lex_node(path, data, i, j)); i = j; hit = True; break
+            if hit: continue
+        i += 1
+    return out
+
+def lex_file(path, lang):
+    try:
+        with open(path, "rb") as fh: data = fh.read()
+    except OSError:
+        return []
+    return lex_data(data, LEX[lang], path, LEX_META[lang])
 
 def py_docs(files):
     out = {}
@@ -199,7 +434,7 @@ def py_docs(files):
         starts, off, nodes = [0], 0, []
         for line in data.split(b"\n"):
             off += len(line) + 1; starts.append(off)
-        reads_doc = any(isinstance(x, ast.Name) and x.id == "__doc__" for x in ast.walk(tree))
+        reads_doc = b"__doc__" in data and any(isinstance(x, ast.Name) and x.id == "__doc__" for x in ast.walk(tree))
         stack = [tree]
         while stack:
             n = stack.pop()
@@ -221,31 +456,84 @@ def py_docs(files):
         if nodes: out[f] = nodes
     return out
 
-EMBED = {"Html": [("JavaScript","script_element","js"), ("Css","style_element","css")]}
+def scan_sg_batch(files, langs):
+    rules = []
+    for lang in langs:
+        rules.append(rule(lang, rid="c"))
+        rules.append("id: e\nlanguage: %s\nrule:\n  kind: ERROR\n" % lang)
+        if lang == "Tsx":
+            rules.append("id: j\nlanguage: %s\nrule:\n  kind: jsx_expression\n" % lang)
+    p = sh([ag(),"scan","--inline-rules","\n---\n".join(rules),"--json=compact",*files])
+    if p.returncode != 0 and not p.stdout.strip():
+        print("cleanker: ast-grep failed (%s)" % ((p.stderr or "").strip().splitlines()[:1],), file=sys.stderr)
+    return json_nodes(p.stdout)
 
-def zig_comments(path):
-    try:
-        data = open(path, "rb").read()
-    except OSError:
-        return []
-    out, i, n = [], 0, len(data)
-    while i < n:
-        c = data[i]
-        if c in (0x22, 0x27):
-            i += 1
-            while i < n and data[i] not in (c, 0x0a):
-                i += 2 if data[i] == 0x5c else 1
-            i += 1
-        elif c == 0x5c and data[i+1:i+2] == b"\\":
-            while i < n and data[i] != 0x0a: i += 1
-        elif c == 0x2f and data[i+1:i+2] == b"/":
-            s = i
-            while i < n and data[i] != 0x0a: i += 1
-            out.append({"file": path, "text": data[s:i].decode("utf-8", "replace"),
-                        "range": {"byteOffset": {"start": s, "end": i}}})
+def scan_all(by_lang):
+    out = collections.defaultdict(list)
+    errs = collections.Counter()
+    containers = collections.defaultdict(list)
+    langs = [k for k, v in by_lang.items() if v]
+    if not langs: return out, errs, containers
+    sg_files, sg_langs = [], []
+    lex_jobs, py_files, embed_jobs = [], [], []
+    for lang in langs:
+        files = by_lang[lang]
+        if lang in SG_LANGS:
+            sg_langs.append(lang)
+            sg_files.extend(files)
+        if lang in LEX:
+            for part in chunks(files, 64, 200_000): lex_jobs.append((lang, part))
+        if lang == "Python":
+            py_files.extend(files)
+        if lang in EMBED:
+            embed_jobs.append((lang, files))
+    jobs = []
+    if sg_files or embed_jobs: ag()
+    if sg_files:
+        for part in chunks(sg_files, 800, 400_000):
+            part_langs = sorted({lang_of(f) for f in part if lang_of(f) in SG_LANGS})
+            jobs.append(("sg", part_langs, part))
+    for lang, part in lex_jobs: jobs.append(("lex", lang, part))
+    if py_files: jobs.append(("py", "Python", py_files))
+    for lang, files in embed_jobs: jobs.append(("embed", lang, files))
+    def run(job):
+        kind, lang, part = job
+        if kind == "sg": return kind, scan_sg_batch(part, lang)
+        if kind == "lex":
+            res = []
+            for f in part: res.extend(lex_file(f, lang))
+            return kind, res
+        if kind == "py": return kind, py_docs(part)
+        return kind, embedded(part, lang)
+    if len(jobs) == 1:
+        results = [run(jobs[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(worker_count(), len(jobs))) as ex:
+            results = [fut.result() for fut in [ex.submit(run, job) for job in jobs]]
+    for kind, res in results:
+        if kind == "sg":
+            for n in res:
+                rid = n["ruleId"]; f = n["file"]
+                if rid == "e": errs[f] += 1
+                elif rid == "j": containers[f].append(n)
+                else: out[f].append(n)
+        elif kind == "lex":
+            for n in res: out[n["file"]].append(n)
+        elif kind == "py":
+            for f, ns in res.items(): out[f].extend(ns)
         else:
-            i += 1
-    return out
+            for n in res: out[n["file"]].append(n)
+    for f, ns in out.items():
+        seen, dedup = set(), []
+        for n in sorted(ns, key=lambda x: (x["range"]["byteOffset"]["start"], -x["range"]["byteOffset"]["end"], 0 if x.get("doc") else 1)):
+            span = (n["range"]["byteOffset"]["start"], n["range"]["byteOffset"]["end"])
+            if span in seen: continue
+            seen.add(span)
+            dedup.append(n)
+        out[f] = dedup
+    return out, errs, containers
+
+EMBED = {"Html": [("JavaScript","script_element","js"), ("Css","style_element","css")]}
 
 def embedded(files, lang):
     out = []
@@ -401,6 +689,7 @@ def fmt_cmd(repo, lang, path):
         return [t,"format","--quiet",path] if t else None
     return None
 
+@functools.lru_cache(maxsize=256)
 def tree_entries(repo, sha):
     p = subprocess.run(["git","-C",repo,"ls-tree","-r","-l","-z",sha], capture_output=True)
     if p.returncode != 0: return {}
@@ -417,14 +706,20 @@ def tree_entries(repo, sha):
         out[path_b.decode("utf-8", "replace")] = (oid, size)
     return out
 
-def batch_blobs(repo, oids):
-    if not oids: return {}
-    uniq = list(dict.fromkeys(oids))
+@functools.lru_cache(maxsize=256)
+def tree_paths(repo, sha):
+    p = subprocess.run(["git","-C",repo,"ls-tree","-r","--name-only","-z",sha], capture_output=True)
+    if p.returncode != 0: return frozenset()
+    return frozenset(x.decode("utf-8", "replace") for x in p.stdout.split(b"\0") if x)
+
+def batch_objects(repo, names):
+    if not names: return {}
+    uniq = list(dict.fromkeys(names))
     p = subprocess.run(["git","-C",repo,"cat-file","--batch"],
                        input=("\n".join(uniq) + "\n").encode(), capture_output=True)
     if p.returncode != 0: return {}
     raw, pos, out = p.stdout, 0, {}
-    for oid in uniq:
+    for name in uniq:
         nl = raw.find(b"\n", pos)
         if nl < 0: break
         hdr = raw[pos:nl].decode("utf-8", "replace")
@@ -435,7 +730,7 @@ def batch_blobs(repo, oids):
         kind, size = parts[1], int(parts[2])
         body = raw[pos:pos + size]
         pos += size + 1
-        if kind == "blob": out[oid] = body
+        if kind == "blob": out[name] = body
     return out
 
 def corpus(top, files, blobs=None):
@@ -456,16 +751,21 @@ def corpus(top, files, blobs=None):
 def refs_in(rel, blob):
     return rel.encode() in blob or os.path.basename(rel).encode() in blob
 
-def refs_to(repo, rel):
-    hits = []
+def ref_texts(repo):
+    out = []
     for f in tracked(repo):
         if f.lower().endswith((".md",".mdx")): continue
         if any(x in SKIP_DIRS for x in f.split("/")): continue
         p = os.path.join(repo, f)
         try:
             if os.path.getsize(p) > 2_000_000: continue
-            t = open(p, encoding="utf-8", errors="ignore").read()
+            out.append((f, open(p, encoding="utf-8", errors="ignore").read()))
         except OSError: continue
+    return out
+
+def refs_to(repo, rel, texts=None):
+    hits = []
+    for f, t in (texts if texts is not None else ref_texts(repo)):
         if rel in t or rel.rsplit("/",1)[-1] in t:
             hits.append((f, "exact" if rel in t else "basename"))
     return hits
@@ -1045,42 +1345,54 @@ def apply(repo, dry=False, fmt=False, force=False, only=None, strip_tests=False)
         lf = {k: [f for f in v if f in only_abs] for k, v in lf.items()}
         lf = {k: v for k, v in lf.items() if v}
     nodes_by_file, errs_before, containers = scan_all(lf)
+    edited_by_lang, orig, counts = {}, {}, {}
     for lang, files in lf.items():
         byfile = {f: nodes_by_file[f] for f in files if nodes_by_file.get(f)}
         targets = [f for f in files if byfile.get(f) or tests]
-        if not targets: continue
-        edited, orig = {}, {}
         for f in targets:
             if f in doomed or not os.path.isfile(f): continue
             try:
-                src = open(f, encoding="utf-8", newline="").read()
+                text = open(f, encoding="utf-8", newline="").read()
             except UnicodeDecodeError:
                 changes.append((f, "skip-encoding", 0)); continue
             ns = byfile.get(f, [])
-            new = strip_src(src, ns, containers.get(f, ()))
+            new = strip_src(text, ns, containers.get(f, ()))
             if tests and f not in hold:
                 new = strip_test_blocks(os.path.relpath(f, repo).replace(os.sep, "/"), new, fmap)
-            if new != src:
-                edited[f] = new; orig[f] = src
-        if not edited: continue
-        if dry:
-            for f in edited: changes.append((f, "strip", len(byfile.get(f, []))))
-            continue
-        for f, new in edited.items():
-            if not write_text(f, new): changes.append((f, "REJECT_IO", 0))
-        bad_io = {f for f, k, _ in changes if k == "REJECT_IO"}
-        edited = {f: v for f, v in edited.items() if os.path.exists(f) and f not in bad_io}
-        _, errs_after, _ = scan_all({lang: list(edited)})
-        for f in list(edited):
-            if errs_before.get(f, 0) == 0 and errs_after.get(f, 0) > 0:
-                open(f,"w",encoding="utf-8",newline="").write(orig[f])
-                changes.append((f, "REJECT_SYNTAX", len(byfile.get(f, []))))
-                del edited[f]
-        for f in edited:
-            changes.append((f, "strip", len(byfile.get(f, []))))
-            if fmt:
-                c = fmt_cmd(repo, lang, f)
-                if c: sh(c)
+            if new != text:
+                edited_by_lang.setdefault(lang, {})[f] = new
+                orig[f] = text
+                counts[f] = len(ns)
+    if dry:
+        for files in edited_by_lang.values():
+            for f in files: changes.append((f, "strip", counts[f]))
+    elif edited_by_lang:
+        bad_io = set()
+        for files in edited_by_lang.values():
+            for f, new in list(files.items()):
+                if not write_text(f, new):
+                    bad_io.add(f); changes.append((f, "REJECT_IO", 0))
+        for lang in list(edited_by_lang):
+            edited_by_lang[lang] = {f: v for f, v in edited_by_lang[lang].items()
+                                    if f not in bad_io and os.path.exists(f)}
+            if not edited_by_lang[lang]: del edited_by_lang[lang]
+        errs_after = {}
+        if edited_by_lang:
+            _, errs_after, _ = scan_all({lang: list(files) for lang, files in edited_by_lang.items()})
+        for lang in list(edited_by_lang):
+            for f in list(edited_by_lang[lang]):
+                if errs_before.get(f, 0) == 0 and errs_after.get(f, 0) > 0:
+                    write_text(f, orig[f])
+                    changes.append((f, "REJECT_SYNTAX", counts[f]))
+                    del edited_by_lang[lang][f]
+            if not edited_by_lang[lang]: del edited_by_lang[lang]
+        for lang, files in edited_by_lang.items():
+            for f in files:
+                changes.append((f, "strip", counts[f]))
+                if fmt:
+                    c = fmt_cmd(repo, lang, f)
+                    if c: sh(c)
+    md_texts = None
     for m in tracked(repo):
         if only and os.path.join(repo, m) not in only_abs: continue
         if not m.lower().endswith((".md",".mdx")): continue
@@ -1090,7 +1402,8 @@ def apply(repo, dry=False, fmt=False, force=False, only=None, strip_tests=False)
             changes.append((os.path.join(repo,m), "keep-legal", 0)); continue
         if pol != "drop": continue
         if ignored(exclude, m): continue
-        refs = refs_to(repo, m)
+        if md_texts is None: md_texts = ref_texts(repo)
+        refs = refs_to(repo, m, md_texts)
         if refs and not force:
             changes.append((os.path.join(repo,m), "keep-referenced", len(refs))); continue
         full = os.path.join(repo, m)
@@ -1132,45 +1445,88 @@ def diff_added_lines(out):
         lines.update(range(start, start + count))
     return lines
 
-def added_lines(repo, path):
-    return diff_added_lines(git(repo,"diff","--cached","-U0","-M","--",path).stdout)
+def unquote_git_path(s):
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        s = s[1:-1]; out = bytearray(); i = 0
+        while i < len(s):
+            if s[i] == "\\" and i + 1 < len(s):
+                c = s[i+1]
+                mapping = {"a":7,"b":8,"f":12,"n":10,"r":13,"t":9,"v":11,"\\":92,'"':34}
+                if c in mapping: out.append(mapping[c]); i += 2; continue
+                if c in "01234567":
+                    k = i + 1
+                    while k < len(s) and k < i + 4 and s[k] in "01234567": k += 1
+                    out.append(int(s[i+1:k], 8)); i = k; continue
+                out.extend(c.encode()); i += 2; continue
+            out.extend(s[i].encode()); i += 1
+        return out.decode("utf-8", "replace")
+    return s
 
-def commit_added_lines(repo, path, bases, sha):
-    lines = set()
-    for base in bases:
-        lines |= diff_added_lines(git(repo,"diff","-U0","-M","%s..%s" % (base, sha), "--", path).stdout)
-    return lines
-
-def in_repo(repo, rev, path):
-    return git(repo,"cat-file","-e","%s:%s" % (rev, path)).returncode == 0
+def batch_diff_added(repo, args, paths):
+    out = collections.defaultdict(set)
+    paths = [p for p in dict.fromkeys(paths) if p]
+    if not paths: return out
+    for i in range(0, len(paths), 256):
+        part = paths[i:i+256]
+        p = sh(["git","-C",repo,"-c","core.quotepath=false","diff",*args,"-U0","-M","--no-color","--no-ext-diff","--",*part])
+        cur = None
+        for line in p.stdout.splitlines():
+            if line.startswith("diff --git "):
+                cur = None
+            elif line.startswith("+++ "):
+                raw = line[4:].rstrip("\t")
+                if raw == "/dev/null":
+                    cur = None
+                else:
+                    raw = unquote_git_path(raw)
+                    if raw.startswith(("a/","b/")): raw = raw[2:]
+                    cur = raw
+                    out.setdefault(cur, set())
+            elif line.startswith("@@ ") and cur is not None:
+                out[cur].update(diff_added_lines(line))
+    return out
 
 def ignored(patterns, path):
     return any(fnmatch.fnmatch(path, pat) or path.startswith(pat.rstrip("/") + "/") for pat in patterns)
 
 SWEEP_KEY = "cleanker.policy"
 
+def parse_config(out):
+    d = {}
+    for rec in out.split("\0"):
+        if not rec: continue
+        k, sep, v = rec.partition("\n")
+        d[k.lower()] = v if sep else ""
+    return d
+
+@functools.lru_cache(maxsize=512)
+def git_config(repo):
+    local = parse_config(git(repo,"config","--local","--list","-z").stdout)
+    merged = parse_config(git(repo,"config","--list","-z").stdout)
+    return local, merged
+
 def setting(repo, key):
-    v = git(repo,"config","--local","--get",key)
-    if v.returncode == 0: return v.stdout.strip()
-    v = git(repo,"config","--get",key)
-    return v.stdout.strip() if v.returncode == 0 else ""
+    local, merged = git_config(repo)
+    k = key.lower()
+    if k in local: return local[k].strip()
+    return merged.get(k,"").strip()
 
 def remote_owner(repo):
-    rem = git(repo,"remote","get-url","origin").stdout.strip()
+    rem = remotes(repo).get("origin","")
     m = re.search(r"[:/]([^/:]+)/[^/]+?(?:\.git)?$", rem)
     return m.group(1) if m else ""
 
 def shadowed(repo):
-    local = git(repo,"config","--local","--get","core.hooksPath").stdout.strip()
-    return local if local else ""
+    return git_config(repo)[0].get("core.hookspath","").strip()
+
+def truthy(v):
+    return v.strip().lower() in {"true","1","yes","on"}
 
 def policy_reason(repo):
-    local = git(repo,"config","--local","--get",SWEEP_KEY)
-    if local.returncode == 0:
-        on = local.stdout.strip().lower() in {"true","1","yes","on"}
-        return "explicit on" if on else "explicit off"
-    sweep = git(repo,"config","--local","--bool","--get","cleanker.sweep")
-    if sweep.returncode == 0 and sweep.stdout.strip().lower() == "true":
+    local, merged = git_config(repo)
+    if SWEEP_KEY in local:
+        return "explicit on" if truthy(local[SWEEP_KEY]) else "explicit off"
+    if truthy(local.get("cleanker.sweep","")):
         return "explicit sweep on"
     top = git(repo,"rev-parse","--show-toplevel").stdout.strip() or os.path.abspath(repo)
     top = os.path.realpath(top)
@@ -1179,7 +1535,7 @@ def policy_reason(repo):
         root = os.path.join(dev, sub)
         if top == root or top.startswith(root + os.sep):
             return ""
-    if git(repo,"remote","get-url","upstream").returncode == 0:
+    if "upstream" in remotes(repo):
         return ""
     roots = git(repo,"log","--max-parents=0","--format=%an%x00%ae","HEAD")
     if roots.returncode == 0 and roots.stdout.strip():
@@ -1191,13 +1547,11 @@ def policy_reason(repo):
         owner = remote_owner(repo)
         if owner and owner in owners: return "owner " + owner
         if not owner:
-            roots = setting(repo,"cleanker.roots").replace(",", " ").split()
-            top = git(repo,"rev-parse","--show-toplevel").stdout.strip()
-            for root in roots:
+            roots_cfg = setting(repo,"cleanker.roots").replace(",", " ").split()
+            for root in roots_cfg:
                 root = os.path.expanduser(root)
                 if top == root or top.startswith(root.rstrip("/") + "/"): return "path " + root
-    merged = git(repo,"config","--get",SWEEP_KEY)
-    if merged.returncode == 0 and merged.stdout.strip().lower() in {"true","1","yes","on"}:
+    if truthy(merged.get(SWEEP_KEY,"")):
         return "explicit on"
     return ""
 
@@ -1210,6 +1564,7 @@ def enroll(paths, on):
     for p in paths:
         if on: git(p,"config","--local",SWEEP_KEY,"true")
         else: git(p,"config","--local","--unset",SWEEP_KEY)
+        git_config.cache_clear()
         done.append((p, enrolled(p)))
     return done
 
@@ -1266,20 +1621,22 @@ def pre_push() -> int:
             entries = tree_entries(top, local_sha)
             files = sorted(f for f in changed if f in entries and not ignored(patterns, f) and not any(x in SKIP_DIRS for x in f.split("/")))
             if not files: continue
-            added_cache = {}
+            added_by_file = {}
+            for base in bases[local_sha]:
+                part = batch_diff_added(top, ["%s..%s" % (base, local_sha)], files)
+                for path, lines in part.items():
+                    added_by_file.setdefault(path, set()).update(lines)
             def added_for(path):
-                if path not in added_cache:
-                    added_cache[path] = commit_added_lines(top, path, bases[local_sha], local_sha)
-                return added_cache[path]
+                return added_by_file.get(path, set())
             md = [f for f in files if f.lower().endswith((".md",".mdx")) and md_policy(f) == "drop"]
-            want = {entries[f][0] for f in files if not f.lower().endswith((".md",".mdx")) and (LANG_OF_EXT.get(ext_of(f)) or (check_tests and (test_candidate(f) or ext_of(f) in {"rs","py","zig"})))}
+            want = {entries[f][0] for f in files if not f.lower().endswith((".md",".mdx")) and (lang_of(f) or (check_tests and (test_candidate(f) or ext_of(f) in {"rs","py","zig"})))}
             need_tree = bool(md or check_tests)
             tree_blobs = {}
             if need_tree:
                 for path, (oid, size) in entries.items():
                     if size <= 2_000_000 and not any(x in SKIP_DIRS for x in path.split("/")):
                         want.add(oid)
-            raw_oids = batch_blobs(top, list(want))
+            raw_oids = batch_objects(top, list(want))
             if need_tree:
                 for path, (oid, size) in entries.items():
                     if size <= 2_000_000 and oid in raw_oids: tree_blobs[path] = raw_oids[oid]
@@ -1288,10 +1645,10 @@ def pre_push() -> int:
             for f in files:
                 low = f.lower()
                 if low.endswith((".md",".mdx")): continue
-                ext = ext_of(low)
-                lang = LANG_OF_EXT.get(ext)
+                lang = lang_of(f)
                 oid = entries[f][0]
                 if not lang or oid not in raw_oids: continue
+                ext = ext_of(low) or "txt"
                 fd, tmp = tempfile.mkstemp(suffix="." + ext)
                 os.close(fd)
                 with open(tmp,"wb") as fh: fh.write(raw_oids[oid])
@@ -1333,7 +1690,7 @@ def pre_push() -> int:
                     if test_candidate(f):
                         if classify_test(f, text, names, fmap)[0] != "unit": continue
                         spans = test_spans(f, text)
-                        newer = not any(in_repo(top, b, f) for b in bases[local_sha])
+                        newer = not any(f in tree_paths(top, b) for b in bases[local_sha])
                         if newer or any(any(i + 1 in added for i in range(s["start"], s["end"] + 1)) for s in spans):
                             bad.append((f, "unit test (cleanker.strip-tests)"))
                         continue
@@ -1368,8 +1725,10 @@ def hook() -> int:
     hay = None
     blobs, tmp_of = {}, {}
     staged_files = staged(top)
+    relevant, src_files = [], []
     for f in staged_files:
         if ignored(patterns, f) or any(x in SKIP_DIRS for x in f.split("/")): continue
+        relevant.append(f)
         low = f.lower()
         if low.endswith((".md",".mdx")):
             if md_policy(f) == "drop":
@@ -1377,27 +1736,24 @@ def hook() -> int:
                 if refs_in(f, hay): continue
                 bad.append((f, 0, "markdown: unreferenced prose; only README, AGENTS and machine-read docs survive"))
             continue
-        ext = ext_of(low)
-        lang = LANG_OF_EXT.get(ext)
-        if not lang: continue
-        data = subprocess.run(["git","-C",top,"show",":"+f],capture_output=True).stdout
+        if lang_of(f): src_files.append(f)
+    raw = batch_objects(top, [":" + f for f in src_files])
+    for f in src_files:
+        ext = ext_of(f) or "txt"
+        data = raw.get(":" + f, b"")
         fd, tmp = tempfile.mkstemp(suffix="." + ext)
         os.close(fd)
         with open(tmp,"wb") as fh: fh.write(data)
-        blobs[f] = (lang, data, tmp)
+        blobs[f] = (lang_of(f), data, tmp)
         tmp_of[tmp] = f
     by_lang = collections.defaultdict(list)
     for f, (lang, data, tmp) in blobs.items(): by_lang[lang].append(tmp)
     nodes_by_file, _, _ = scan_all(by_lang)
-    added_cache = {}
-    def added_set(path):
-        if path not in added_cache:
-            added_cache[path] = added_lines(top, path)
-        return added_cache[path]
+    added_cache = batch_diff_added(top, ["--cached"], src_files) if src_files else {}
     for tmp, found in nodes_by_file.items():
         f = tmp_of.get(tmp)
         if not f: continue
-        added = added_set(f)
+        added = added_cache.get(f, set())
         for n in found:
             if classified(n["text"]) == "keep": continue
             line = blobs[f][1].count(b"\n", 0, n["range"]["byteOffset"]["start"]) + 1
@@ -1407,8 +1763,7 @@ def hook() -> int:
         names = project_names(top)
         overlay = {f: data.decode("utf-8", "ignore") for f, (_, data, _) in blobs.items()}
         fmap = function_map(top, overlay=overlay)
-        for f in staged_files:
-            if ignored(patterns, f) or any(x in SKIP_DIRS for x in f.split("/")): continue
+        for f in relevant:
             if not test_candidate(f) or e2e_named(f): continue
             text = blobs[f][1].decode("utf-8", "ignore") if f in blobs else ""
             if not text:
@@ -1419,7 +1774,7 @@ def hook() -> int:
         for f, (lang, data, tmp) in blobs.items():
             if e2e_named(f) or test_candidate(f): continue
             text = data.decode("utf-8", "ignore")
-            added = added_set(f)
+            added = added_cache.get(f, set())
             hit = 0
             for s in test_spans(f, text):
                 if not unit_proven(f, s["text"], fmap): continue

@@ -366,6 +366,78 @@ pkgs.stdenv.mkDerivation {
                 throw new Error("cleanker command failed to split flags");
               }
             ' "$ext_file" "$tmp/ext" 
+
+            mkdir -p "$tmp/langs"
+            git -C "$tmp/langs" init -q
+            git -C "$tmp/langs" remote add origin git@github.com:y0usaf/langs-check.git
+            python3 - "$tmp/langs" <<'LANGPY'
+import os, subprocess, sys
+td = sys.argv[1]
+cases = {
+    "a.luin": ('; SPDX-License-Identifier: MIT\n; drop me\n(let ((s "; not a comment") (c #\\;))\n  #| nested #| block |# comment |#\n  (print s)) ; trailing\n',
+               '; SPDX-License-Identifier: MIT\n(let ((s "; not a comment") (c #\\;))\n  (print s))\n'),
+    "a.luau": ('--!strict\n-- drop line\nlocal s = "-- not comment"\n--[[ block\ncomment ]]\nlocal t = [=[ -- not comment ]=]\n--[=[ long block ]=]\nprint(s, t) -- end\n',
+               '--!strict\nlocal s = "-- not comment"\nlocal t = [=[ -- not comment ]=]\nprint(s, t)\n'),
+    "a.toml": ('# top comment\nurl = "https://example.com/#frag" # trailing\nml = """\n# inside multiline\n"""\nlit = \'\'\'\n# inside literal\n\'\'\'\n',
+               'url = "https://example.com/#frag"\nml = """\n# inside multiline\n"""\nlit = \'\'\'\n# inside literal\n\'\'\'\n'),
+    "a.glsl": ('#version 450\n#pragma optimize(on)\n// shader comment\n/* block */\nvoid main() { float x = 1.0; } // end\n',
+               '#version 450\n#pragma optimize(on)\nvoid main() { float x = 1.0; }\n'),
+    "a.wgsl": ('/* outer /* nested */ comment */\n// line\n@fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }\n',
+               '@fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }\n'),
+    "a.ps1": ('# drop\n<# block\ncomment #>\n$u = "http://x/#y"\n$h = @\'\n# inside here-string\n\'@\nWrite-Output $u # end\n',
+              '$u = "http://x/#y"\n$h = @\'\n# inside here-string\n\'@\nWrite-Output $u\n'),
+    "a.sql": ('-- line comment\n/* block */\nSELECT \'-- not comment\', $$-- dollar$$ FROM t; -- end\n',
+              'SELECT \'-- not comment\', $$-- dollar$$ FROM t;\n'),
+    "a.zsh": ('#!/usr/bin/env zsh\n# drop me\necho foo#bar "# not"\ncat <<EOF\n# inside heredoc\nEOF\necho ok # end\n',
+              '#!/usr/bin/env zsh\necho foo#bar "# not"\ncat <<EOF\n# inside heredoc\nEOF\necho ok\n'),
+    "a.fish": ('#!/usr/bin/env fish\n# drop me\necho "# not" ok # end\n',
+               '#!/usr/bin/env fish\necho "# not" ok\n'),
+    "a.scss": ('// scss line\n/* block */\n.a { background: url(https://x.io/a.png); content: "// ok"; }\n',
+               '.a { background: url(https://x.io/a.png); content: "// ok"; }\n'),
+    "a.xml": ('<!-- drop me -->\n<root><![CDATA[<!-- keep -->]]><a/></root>\n',
+              '<root><![CDATA[<!-- keep -->]]><a/></root>\n'),
+    "a.proto": ('// proto comment\n/* block */\nsyntax = "proto3";\nmessage M { string s = 1; } // end\n',
+                'syntax = "proto3";\nmessage M { string s = 1; }\n'),
+    "Makefile": ('# top comment\nall:\n\techo "# keep recipe" # keep in recipe\nVAR = 1 # trailing\n',
+                 'all:\n\techo "# keep recipe" # keep in recipe\nVAR = 1\n'),
+    "Dockerfile": ('# syntax=docker/dockerfile:1\n# drop me\nFROM alpine\nRUN echo "http://x/#y"\n',
+                   '# syntax=docker/dockerfile:1\nFROM alpine\nRUN echo "http://x/#y"\n'),
+    "a.tf": ('# hcl hash\n// hcl slash\n/* block */\nresource "a" "b" {\n  s = "http://x/#y"\n  h = <<EOF\n# keep heredoc\nEOF\n}\n',
+             'resource "a" "b" {\n  s = "http://x/#y"\n  h = <<EOF\n# keep heredoc\nEOF\n}\n'),
+    "a.jsonc": ('// jsonc comment\n{\n  /* block */\n  "url": "https://example.com//x"\n}\n',
+                '{\n  "url": "https://example.com//x"\n}\n'),
+}
+for fn, (src, _) in cases.items():
+    with open(os.path.join(td, fn), "w", encoding="utf-8") as fh:
+        fh.write(src)
+subprocess.run(["git", "-C", td, "add", "."], check=True)
+LANGPY
+            python3 "$src/cleanker.py" clean --force "$tmp/langs"
+            python3 - "$tmp/langs" <<'VERPY'
+import os, sys
+td = sys.argv[1]
+want = {
+    "a.luin": '; SPDX-License-Identifier: MIT\n(let ((s "; not a comment") (c #\\;))\n  (print s))\n',
+    "a.luau": '--!strict\nlocal s = "-- not comment"\nlocal t = [=[ -- not comment ]=]\nprint(s, t)\n',
+    "a.toml": 'url = "https://example.com/#frag"\nml = """\n# inside multiline\n"""\nlit = \'\'\'\n# inside literal\n\'\'\'\n',
+    "a.glsl": '#version 450\n#pragma optimize(on)\nvoid main() { float x = 1.0; }\n',
+    "a.wgsl": '@fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }\n',
+    "a.ps1": '$u = "http://x/#y"\n$h = @\'\n# inside here-string\n\'@\nWrite-Output $u\n',
+    "a.sql": 'SELECT \'-- not comment\', $$-- dollar$$ FROM t;\n',
+    "a.zsh": '#!/usr/bin/env zsh\necho foo#bar "# not"\ncat <<EOF\n# inside heredoc\nEOF\necho ok\n',
+    "a.fish": '#!/usr/bin/env fish\necho "# not" ok\n',
+    "a.scss": '.a { background: url(https://x.io/a.png); content: "// ok"; }\n',
+    "a.xml": '<root><![CDATA[<!-- keep -->]]><a/></root>\n',
+    "a.proto": 'syntax = "proto3";\nmessage M { string s = 1; }\n',
+    "Makefile": 'all:\n\techo "# keep recipe" # keep in recipe\nVAR = 1\n',
+    "Dockerfile": '# syntax=docker/dockerfile:1\nFROM alpine\nRUN echo "http://x/#y"\n',
+    "a.tf": 'resource "a" "b" {\n  s = "http://x/#y"\n  h = <<EOF\n# keep heredoc\nEOF\n}\n',
+    "a.jsonc": '{\n  "url": "https://example.com//x"\n}\n',
+}
+for fn, expected in want.items():
+    got = open(os.path.join(td, fn), encoding="utf-8").read()
+    assert got == expected, f"mismatch in {fn}: {got!r} != {expected!r}"
+VERPY
   '';
   installPhase = ''
     install -Dm755 $src/cleanker.py $out/libexec/cleanker.py
