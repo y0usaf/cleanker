@@ -447,6 +447,20 @@ for fn, expected in want.items():
     got = open(os.path.join(td, fn), encoding="utf-8").read()
     assert got == expected, f"mismatch in {fn}: {got!r} != {expected!r}"
 VERPY
+            ${pkgs.python3}/bin/python3 - "$src/cleanker.py" <<'HDRPY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("cleanker", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+src = "cat <<-EOF\n  EOF\n# kept in heredoc\nEOF\necho hi\n"
+nodes = m.lex_data(src.encode(), m.LEX["Zsh"], "t.zsh", m.LEX_META["Zsh"])
+assert nodes == [], nodes
+assert m.strip_src(src, nodes) == src
+tab_src = "cat <<-EOF\n\tEOF\n# dropped\necho hi\n"
+tab_nodes = m.lex_data(tab_src.encode(), m.LEX["Zsh"], "t.zsh", m.LEX_META["Zsh"])
+assert [n["text"] for n in tab_nodes] == ["# dropped"], tab_nodes
+assert m.strip_src(tab_src, tab_nodes) == "cat <<-EOF\n\tEOF\necho hi\n"
+HDRPY
   '';
   installPhase = ''
     install -Dm755 $src/cleanker.py $out/libexec/cleanker.py

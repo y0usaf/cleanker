@@ -262,7 +262,7 @@ def skip_heredoc(data, i):
         eol = n if end < 0 else end
         content = data[line:eol]
         if content.endswith(b"\r"): content = content[:-1]
-        cand = content.lstrip(b" \t") if strip_tabs else content
+        cand = content.lstrip(b"\t") if strip_tabs else content
         if cand == marker: return line + len(content)
         if end < 0: break
         line = end + 1
