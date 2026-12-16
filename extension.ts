@@ -20,24 +20,18 @@ const counts = (out: string) => {
   return m ? Number(m[1]) + Number(m[2]) + Number(m[3] ?? 0) : 0;
 };
 
-const written = (input: unknown): string | undefined => {
+const fieldOf = (input: unknown, fields: readonly string[], ok: (v: string) => boolean = () => true) => {
   if (!input || typeof input !== "object") return undefined;
-  for (const f of WRITE_FIELDS) {
+  for (const f of fields) {
     const v = (input as Record<string, unknown>)[f];
-    if (typeof v === "string" && v.length > 0) return v;
+    if (typeof v === "string" && v.length > 0 && ok(v)) return v;
   }
   return undefined;
 };
 
-const toolCwd = (input: unknown, fallback: string): string => {
-  if (input && typeof input === "object") {
-    for (const f of CWD_FIELDS) {
-      const v = (input as Record<string, unknown>)[f];
-      if (typeof v === "string" && v.length > 0 && existsSync(v)) return v;
-    }
-  }
-  return fallback;
-};
+const written = (input: unknown): string | undefined => fieldOf(input, WRITE_FIELDS);
+
+const toolCwd = (input: unknown, fallback: string): string => fieldOf(input, CWD_FIELDS, existsSync) ?? fallback;
 
 const repoRoot = (dir: string): string | null => {
   if (!existsSync(dir)) return null;
@@ -86,8 +80,8 @@ const snapshot = (dir: string): Snapshot | null => {
   return { root, files };
 };
 
-const keyOf = (event: { toolCallId?: unknown }) =>
-  typeof event.toolCallId === "string" && event.toolCallId.length > 0 ? event.toolCallId : "__default__";
+const keyOf = (event?: { toolCallId?: unknown }) =>
+  typeof event?.toolCallId === "string" && event.toolCallId.length > 0 ? event.toolCallId : "__default__";
 
 export default function (pi: ExtensionAPI) {
   const touched = new Set<string>();
@@ -115,7 +109,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_result", async (event, ctx) => {
-    const k = event ? keyOf(event) : "__default__";
+    const k = keyOf(event);
     const pre = pending.get(k);
     pending.delete(k);
     if (!event || event.isError) return;

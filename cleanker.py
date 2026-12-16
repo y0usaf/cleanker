@@ -58,9 +58,6 @@ def sh(args, **kw):
 def git(repo, *args):
     return sh(["git","-C",repo,*args])
 
-def repo_root(gitdir):
-    return os.path.dirname(gitdir)
-
 def common_dir(repo):
     p = git(repo,"rev-parse","--path-format=absolute","--git-common-dir")
     return p.stdout.strip() or repo
@@ -69,7 +66,7 @@ def discover(root):
     gitdirs = [x for x in sh(["find",root,"-maxdepth","6","-name",".git","-not","-path","*/.git/*","-print0"]).stdout.split("\0") if x]
     groups = {}
     for g in gitdirs:
-        d = repo_root(g)
+        d = os.path.dirname(g)
         if any(part in SKIP_DIRS for part in d.split(os.sep)): continue
         rel = os.path.relpath(d, root)
         if any(part.startswith(".") for part in rel.split(os.sep)): continue
@@ -97,17 +94,16 @@ def lang_files(repo, exclude=()):
     for rel in tracked(repo):
         if any(part in SKIP_DIRS for part in rel.split("/")): continue
         if exclude and ignored(exclude, rel): continue
-        e = rel.rsplit(".",1)[-1].lower() if "." in os.path.basename(rel) else ""
-        l = LANG_OF_EXT.get(e)
+        l = LANG_OF_EXT.get(ext_of(rel))
         if l: out[l].append(os.path.join(repo,rel))
     return out
 
-def rule(lang, kinds=None, inside=None):
+def rule(lang, kinds=None, inside=None, rid="c"):
     ks = kinds or KINDS.get(lang,["comment"])
     body = "  any:\n" + "".join("    - kind: %s\n" % k for k in ks)
     if inside:
         body = "  all:\n    - kind: %s\n    - inside:\n        kind: %s\n        stopBy: end\n" % (ks[0], inside)
-    return "id: c\nlanguage: %s\nrule:\n%s" % (lang, body)
+    return "id: %s\nlanguage: %s\nrule:\n%s" % (rid, lang, body)
 
 def chunks(files, limit=800, budget=400_000):
     batch, size = [], 0
@@ -124,26 +120,19 @@ def scan(files, lang, kinds=None, inside=None):
         out.extend(scan_chunk(part, lang, kinds, inside))
     return out
 
-def scan_chunk(files, lang, kinds=None, inside=None):
-    p = sh([ag(),"scan","--inline-rules",rule(lang,kinds,inside),"--json=stream",*files])
-    if p.returncode != 0 and not p.stdout.strip():
-        print("cleanker: ast-grep failed for %s (%s)" % (lang, (p.stderr or "").strip().splitlines()[:1]), file=sys.stderr)
+def json_nodes(stdout):
     out = []
-    for line in p.stdout.splitlines():
+    for line in stdout.splitlines():
         if '"ruleId"' in line:
             try: out.append(json.loads(line))
             except ValueError: pass
     return out
 
-def scan_rule(files, rules):
-    out = []
-    for part in chunks(files):
-        p = sh([ag(),"scan","--inline-rules",rules,"--json=stream",*part])
-        for line in p.stdout.splitlines():
-            if '"ruleId"' in line:
-                try: out.append(json.loads(line))
-                except ValueError: pass
-    return out
+def scan_chunk(files, lang, kinds=None, inside=None):
+    p = sh([ag(),"scan","--inline-rules",rule(lang,kinds,inside),"--json=stream",*files])
+    if p.returncode != 0 and not p.stdout.strip():
+        print("cleanker: ast-grep failed for %s (%s)" % (lang, (p.stderr or "").strip().splitlines()[:1]), file=sys.stderr)
+    return json_nodes(p.stdout)
 
 def scan_all(by_lang):
     langs = [k for k, v in by_lang.items() if v]
@@ -164,8 +153,7 @@ def scan_all(by_lang):
             if l not in part_langs: part_langs.append(l)
         rules = []
         for lang in part_langs:
-            ks = KINDS.get(lang, ["comment"])
-            rules.append("id: c_%s\nlanguage: %s\nrule:\n  any:\n%s" % (lang, lang, "".join("    - kind: %s\n" % k for k in ks)))
+            rules.append(rule(lang, rid="c_" + lang))
             rules.append("id: e_%s\nlanguage: %s\nrule:\n  kind: ERROR\n" % (lang, lang))
             if lang == "Tsx":
                 rules.append("id: j_%s\nlanguage: %s\nrule:\n  kind: jsx_expression\n" % (lang, lang))
@@ -179,10 +167,7 @@ def scan_all(by_lang):
                 if lang == "Tsx":
                     for c in scan(by_part[lang], lang, ["jsx_expression"]): containers[c["file"]].append(c)
         else:
-            for line in p.stdout.splitlines():
-                if '"ruleId"' not in line: continue
-                try: n = json.loads(line)
-                except ValueError: continue
+            for n in json_nodes(p.stdout):
                 rid = n["ruleId"]
                 if rid.startswith("e_"): errs[n["file"]] += 1
                 elif rid.startswith("j_"): containers[n["file"]].append(n)
@@ -193,7 +178,7 @@ def scan_all(by_lang):
         out[f] = zig_comments(f)
     for f, nodes in py_docs(by_lang.get("Python", ())).items():
         out[f].extend(nodes)
-    for f, ns in list(out.items()):
+    for f, ns in out.items():
         seen, dedup = set(), []
         for n in sorted(ns, key=lambda x: (x["range"]["byteOffset"]["start"], -x["range"]["byteOffset"]["end"], 0 if x.get("doc") else 1)):
             span = (n["range"]["byteOffset"]["start"], n["range"]["byteOffset"]["end"])
@@ -307,12 +292,7 @@ def strip_src(src, nodes, containers=()):
         return starts[k] + len(lines[k])
     cuts = collections.defaultdict(list)
     dropped = set()
-    uniq, seen_spans = [], set()
-    for n in sorted(nodes, key=lambda x: (x["range"]["byteOffset"]["start"], -x["range"]["byteOffset"]["end"])):
-        sp = (n["range"]["byteOffset"]["start"], n["range"]["byteOffset"]["end"])
-        if sp in seen_spans: continue
-        seen_spans.add(sp)
-        uniq.append(n)
+    uniq = sorted(nodes, key=lambda x: (x["range"]["byteOffset"]["start"], -x["range"]["byteOffset"]["end"]))
     verdict = {id(n): classified(n["text"]) for n in uniq}
     kept = [(n["range"]["byteOffset"]["start"], n["range"]["byteOffset"]["end"])
             for n in uniq if verdict[id(n)] == "keep"]
@@ -473,21 +453,8 @@ def corpus(top, files, blobs=None):
         except OSError: continue
     return b"\n".join(parts)
 
-def refs_in(top, rel, files=None, blob=None):
-    base = os.path.basename(rel)
-    if blob is not None:
-        return ["*"] if (rel.encode() in blob or base.encode() in blob) else []
-    hits = []
-    for f in (files if files is not None else tracked(top)):
-        if f.lower().endswith((".md",".mdx")) or f == rel: continue
-        if any(x in SKIP_DIRS for x in f.split("/")): continue
-        p = os.path.join(top, f)
-        try:
-            if os.path.getsize(p) > 2_000_000: continue
-            with open(p, "rb") as fh: data = fh.read()
-        except OSError: continue
-        if rel.encode() in data or base.encode() in data: hits.append(f)
-    return hits
+def refs_in(rel, blob):
+    return rel.encode() in blob or os.path.basename(rel).encode() in blob
 
 def refs_to(repo, rel):
     hits = []
@@ -509,7 +476,6 @@ FIXTURE_DIR_NAMES = {"fixtures","fixture","data","snapshots","__snapshots__","te
 CODE_EXTS = {"py","pyi","rs","go","js","ts","tsx","jsx","mjs","cjs","cs","fs","rb","lua","lisp","el","ex","exs",
              "c","h","cc","cpp","hpp","cxx","hh","sh","bash","zsh","nix","kt","swift","scala","java","php","dart","pl","r"}
 DATA_EXTS = {"toml","json","yaml","yml","txt","snap","csv","tsv"}
-PROJ_EXTS = {"csproj","fsproj","vbproj","sln","slnx"}
 COMMON_BASENAMES = {"mod.rs","lib.rs","main.rs","__init__.py","index.js","index.ts","index.tsx","build.rs",
                     "utils.py","utils.rs","setup.py","common.py","common.rs","helpers.py","helpers.rs","support.py"}
 E2E_NAME_RE = re.compile(r"(?:^|[._-])(?:e2e|end[-_]?to[-_]?end|integration|acceptance|functional|smoke|vm|nixos)(?:[._-]|$)", re.I)
@@ -545,7 +511,6 @@ def test_stem(stem):
 def test_candidate(rel):
     e = ext_of(rel)
     stem = stem_of(rel)
-    if e in PROJ_EXTS: return False
     if e not in CODE_EXTS and e not in DATA_EXTS: return False
     deep = rel.split("/")[:-1]
     for k, seg in enumerate(deep):
@@ -786,12 +751,7 @@ def traced_unit(rel, text, fmap, stack, depth=0):
                 return False
             if not follows_clean(d, fmap, stack, depth): return False
             continue
-        if qual in {"crate", "super", "self", "Self"}:
-            d = resolve_call(name, rel, fmap, qual)
-            if d is None or d is AMBIG: return False
-            if not follows_clean(d, fmap, stack, depth): return False
-            continue
-        if qual in repo_modules(fmap):
+        if qual in {"crate", "super", "self", "Self"} or qual in repo_modules(fmap):
             d = resolve_call(name, rel, fmap, qual)
             if d is None or d is AMBIG: return False
             if not follows_clean(d, fmap, stack, depth): return False
@@ -1055,6 +1015,16 @@ def plan_tests(repo, exclude, only=None, fmap=None):
         if changed and new != text: edits[os.path.join(repo, rel)] = new
     return deletes, keeps, edits
 
+def write_text(path, text):
+    try:
+        mode = os.stat(path).st_mode
+        if not os.access(path, os.W_OK): os.chmod(path, mode | 0o200)
+        open(path, "w", encoding="utf-8", newline="").write(text)
+        os.chmod(path, mode)
+    except OSError:
+        return False
+    return True
+
 def apply(repo, dry=False, fmt=False, force=False, only=None, strip_tests=False):
     changes = []
     if not force:
@@ -1070,16 +1040,11 @@ def apply(repo, dry=False, fmt=False, force=False, only=None, strip_tests=False)
     doomed = {os.path.join(repo, rel) for rel in deletes}
     hold = {p for p, kind, _ in keeps if kind.startswith(("keep-e2e", "keep-unknown", "keep-ref:"))}
     lf = lang_files(repo, exclude)
+    only_abs = {os.path.abspath(x) for x in only} if only else set()
     if only:
-        scoped = set(os.path.abspath(x) for x in only)
-        lf = {k: [f for f in v if f in scoped] for k, v in lf.items()}
+        lf = {k: [f for f in v if f in only_abs] for k, v in lf.items()}
         lf = {k: v for k, v in lf.items() if v}
-        if not lf:
-            nodes_by_file, errs_before, containers = {}, collections.Counter(), {}
-        else:
-            nodes_by_file, errs_before, containers = scan_all(lf)
-    else:
-        nodes_by_file, errs_before, containers = scan_all(lf)
+    nodes_by_file, errs_before, containers = scan_all(lf)
     for lang, files in lf.items():
         byfile = {f: nodes_by_file[f] for f in files if nodes_by_file.get(f)}
         targets = [f for f in files if byfile.get(f) or tests]
@@ -1102,13 +1067,7 @@ def apply(repo, dry=False, fmt=False, force=False, only=None, strip_tests=False)
             for f in edited: changes.append((f, "strip", len(byfile.get(f, []))))
             continue
         for f, new in edited.items():
-            try:
-                mode = os.stat(f).st_mode
-                if not os.access(f, os.W_OK): os.chmod(f, mode | 0o200)
-                open(f,"w",encoding="utf-8",newline="").write(new)
-                os.chmod(f, mode)
-            except OSError:
-                changes.append((f, "REJECT_IO", 0))
+            if not write_text(f, new): changes.append((f, "REJECT_IO", 0))
         bad_io = {f for f, k, _ in changes if k == "REJECT_IO"}
         edited = {f: v for f, v in edited.items() if os.path.exists(f) and f not in bad_io}
         _, errs_after, _ = scan_all({lang: list(edited)})
@@ -1123,7 +1082,7 @@ def apply(repo, dry=False, fmt=False, force=False, only=None, strip_tests=False)
                 c = fmt_cmd(repo, lang, f)
                 if c: sh(c)
     for m in tracked(repo):
-        if only and os.path.join(repo, m) not in {os.path.abspath(x) for x in only}: continue
+        if only and os.path.join(repo, m) not in only_abs: continue
         if not m.lower().endswith((".md",".mdx")): continue
         if any(x in SKIP_DIRS for x in m.split("/")): continue
         pol = md_policy(m)
@@ -1150,17 +1109,8 @@ def apply(repo, dry=False, fmt=False, force=False, only=None, strip_tests=False)
         for full, text in edits.items():
             changes.append((full, "test-wiring", 0))
             if not dry:
-                try:
-                    mode = os.stat(full).st_mode
-                    if not os.access(full, os.W_OK): os.chmod(full, mode | 0o200)
-                    open(full,"w",encoding="utf-8",newline="").write(text)
-                    os.chmod(full, mode)
-                except OSError:
-                    changes.append((full, "REJECT_IO", 0))
+                if not write_text(full, text): changes.append((full, "REJECT_IO", 0))
     return changes
-
-def dirty(repo):
-    return bool(git(repo,"status","--porcelain","--untracked-files=no").stdout.strip())
 
 def default_scope(root):
     out = []
@@ -1317,9 +1267,9 @@ def pre_push() -> int:
             files = sorted(f for f in changed if f in entries and not ignored(patterns, f) and not any(x in SKIP_DIRS for x in f.split("/")))
             if not files: continue
             added_cache = {}
-            def added_for(path, _sha=local_sha, _bases=bases[local_sha]):
+            def added_for(path):
                 if path not in added_cache:
-                    added_cache[path] = commit_added_lines(top, path, _bases, _sha)
+                    added_cache[path] = commit_added_lines(top, path, bases[local_sha], local_sha)
                 return added_cache[path]
             md = [f for f in files if f.lower().endswith((".md",".mdx")) and md_policy(f) == "drop"]
             want = {entries[f][0] for f in files if not f.lower().endswith((".md",".mdx")) and (LANG_OF_EXT.get(ext_of(f)) or (check_tests and (test_candidate(f) or ext_of(f) in {"rs","py","zig"})))}
@@ -1338,7 +1288,7 @@ def pre_push() -> int:
             for f in files:
                 low = f.lower()
                 if low.endswith((".md",".mdx")): continue
-                ext = low.rsplit(".",1)[-1] if "." in os.path.basename(low) else ""
+                ext = ext_of(low)
                 lang = LANG_OF_EXT.get(ext)
                 oid = entries[f][0]
                 if not lang or oid not in raw_oids: continue
@@ -1368,7 +1318,7 @@ def pre_push() -> int:
                     blob = raw_oids.get(entries[m][0], b"")
                     lines = blob.decode("utf-8", "ignore").split("\n")
                     if not any(i - 1 < len(lines) and lines[i-1].strip() for i in added): continue
-                    if refs_in(top, m, blob=hay): continue
+                    if refs_in(m, hay): continue
                     bad.append((m, "unreferenced prose"))
             if check_tests:
                 names = project_names(top, commit_files=tree_blobs)
@@ -1417,17 +1367,17 @@ def hook() -> int:
     bad = []
     hay = None
     blobs, tmp_of = {}, {}
-    for f in staged(top):
+    staged_files = staged(top)
+    for f in staged_files:
         if ignored(patterns, f) or any(x in SKIP_DIRS for x in f.split("/")): continue
         low = f.lower()
         if low.endswith((".md",".mdx")):
             if md_policy(f) == "drop":
                 if hay is None: hay = corpus(top, tracked(top))
-                if refs_in(top, f, blob=hay): continue
-            if md_policy(f) == "drop":
+                if refs_in(f, hay): continue
                 bad.append((f, 0, "markdown: unreferenced prose; only README, AGENTS and machine-read docs survive"))
             continue
-        ext = low.rsplit(".",1)[-1] if "." in os.path.basename(low) else ""
+        ext = ext_of(low)
         lang = LANG_OF_EXT.get(ext)
         if not lang: continue
         data = subprocess.run(["git","-C",top,"show",":"+f],capture_output=True).stdout
@@ -1457,7 +1407,7 @@ def hook() -> int:
         names = project_names(top)
         overlay = {f: data.decode("utf-8", "ignore") for f, (_, data, _) in blobs.items()}
         fmap = function_map(top, overlay=overlay)
-        for f in staged(top):
+        for f in staged_files:
             if ignored(patterns, f) or any(x in SKIP_DIRS for x in f.split("/")): continue
             if not test_candidate(f) or e2e_named(f): continue
             text = blobs[f][1].decode("utf-8", "ignore") if f in blobs else ""
@@ -1494,10 +1444,7 @@ def paths_to_repos(args, root):
         if top: out.append(top)
         elif os.path.isdir(p): out.extend(r["path"] for r in default_scope(p))
         else: print("cleanker: %s is not a repository or a directory" % raw, file=sys.stderr)
-    seen = []
-    for p in out:
-        if p not in seen: seen.append(p)
-    return seen
+    return list(dict.fromkeys(out))
 
 def main():
     ap = argparse.ArgumentParser(prog="cleanker", description="Remove comments and unreferenced prose.")
@@ -1545,13 +1492,13 @@ def main():
         return
     dry = a.cmd == "dry-run"
     total = collections.Counter()
+    only = a.file or None
     for path in repos:
-        only = [os.path.abspath(x) for x in a.file] or None
         ch = apply(path, dry=dry, fmt=a.format, force=a.force, only=only,
                    strip_tests=getattr(a, "strip_tests", False))
         n = collections.Counter(k for _, k, _ in ch)
         if not ch: continue
-        rm_tests = sum(v for k, v in n.items() if k in {"rm-test","rm-test-gone"} or k == "test-wiring")
+        rm_tests = sum(v for k, v in n.items() if k in {"rm-test", "rm-test-gone", "test-wiring"})
         kept = sum(v for k, v in n.items() if k.startswith("keep-e2e") or k.startswith("keep-ref:"))
         print("%-52s strip=%-4d md=%-3d tests=%-3d kept=%-3d referenced=%-3d legal=%-2d reject=%d" % (
             os.path.relpath(path, os.path.expanduser("~")), n["strip"], n["rm-md"],
@@ -1561,7 +1508,7 @@ def main():
             if k.startswith(("keep-e2e", "keep-ref:")):
                 print("   kept %s (%s)" % (os.path.relpath(f, path), k.split(":",1)[-1]))
             if k in {"skip-not-enrolled", "skip-explicit-off"}:
-                print("   skipped: %s (use --force to override)" % k.replace("skip-", ""), end="\n")
+                print("   skipped: %s (use --force to override)" % k.replace("skip-", ""))
         for k in n: total[k] += n[k]
     if dry: print("(dry run; nothing written)")
     print("total", dict(total))
