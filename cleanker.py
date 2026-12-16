@@ -10,7 +10,7 @@ LANG_OF_EXT = {"py":"Python","pyi":"Python","rs":"Rust","ts":"TypeScript","tsx":
   "cpp":"Cpp","cc":"Cpp","hpp":"Cpp","cxx":"Cpp","cs":"CSharp","zig":"Zig","sh":"Bash","bash":"Bash","rb":"Ruby",
   "swift":"Swift","kt":"Kotlin","java":"Java","scala":"Scala","ex":"Elixir","exs":"Elixir","hs":"Haskell","php":"Php","dart":"Dart",
   "css":"Css","html":"Html","htm":"Html","yml":"Yaml","yaml":"Yaml",
-  "luin":"Lisp","lisp":"Lisp","lsp":"Lisp","scm":"Lisp","clj":"Lisp","cljs":"Lisp","el":"Lisp",
+  "luin":"Lisp","lisp":"CommonLisp","lsp":"CommonLisp","scm":"CommonLisp","clj":"Lisp","cljs":"Lisp","el":"Lisp",
   "luau":"Luau","toml":"Toml","glsl":"Glsl","vert":"Glsl","frag":"Glsl","comp":"Glsl","geom":"Glsl",
   "tesc":"Glsl","tese":"Glsl","wgsl":"Wgsl","ps1":"PowerShell","psm1":"PowerShell","psd1":"PowerShell",
   "sql":"Sql","zsh":"Zsh","fish":"Fish","scss":"Scss","xml":"Xml","proto":"Proto","mk":"Makefile",
@@ -21,6 +21,7 @@ KINDS = {"Rust":["line_comment","block_comment"],"Java":["line_comment","block_c
          "Scala":["comment","block_comment"],"Dart":["comment"]}
 LEX = {
   "Lisp": {"line": (b";",), "blocks": ((b"#|", b"|#", True),), "strings": ((b'"', b'"', b"\\", False, True),), "char": (b"#\\",)},
+  "CommonLisp": {"line": (b";",), "blocks": ((b"#|", b"|#", True),), "strings": ((b'"', b'"', b"\\", False, True), (b"|", b"|", b"\\", False, True)), "char": (b"#\\",)},
   "Luau": {"line": (b"--",), "strings": ((b'"', b'"', b"\\", False, True), (b"'", b"'", b"\\", False, True), (b"`", b"`", b"\\", False, True)), "long_bracket": True},
   "Toml": {"line": (b"#",), "strings": ((b'"""', b'"""', b"\\", False, True), (b"'''", b"'''", b"", False, True), (b'"', b'"', b"\\", False, False), (b"'", b"'", b"", False, False))},
   "Glsl": {"line": (b"//",), "blocks": ((b"/*", b"*/", False),), "strings": ((b'"', b'"', b"\\", False, False),)},
@@ -52,14 +53,14 @@ DIRECTIVE = [
   r"noinspection", r"@flow", r"fallthrough", r"^//\s*@vitest-environment", r"rome-ignore",
   r"@vite-ignore", r"webpack[A-Z][A-Za-z]*\s*:", r"turbopackIgnore",
   r"@jest-environment", r"Copyright \(c\)", r"Copyright \d{4}", r"Permission is hereby granted",
-  r"Apache License", r"MIT License", r"Licensed under", r"@generated", r"DO NOT EDIT",
+  r"Apache License", r"MIT License", r"Licensed under", r"@generated", r"(?i:do not edit)",
   r"^#\s*renovate:", r"^#\s*yamllint", r"^#\s*yaml-language-server", r"^#\s*editorconfig",
   r"<!--\s*prettier-", r"<!--\s*markdownlint", r"<!--\s*htmlhint", r"<!--\s*cspell",
   r"<!--#include", r"<!--\s*keep", r"^//\s*==/?UserScript==",
   r"@(?:type|typedef|template|satisfies|callback|enum|import|overload)\b", r"@(?:param|returns?)\s*\{",
-  r"^//\s*@(name|namespace|version|description|author|license|match|exclude-match|include|exclude|grant|connect|require|resource|icon|run-at|noframes|inject-into|sandbox|unwrap|downloadURL|updateURL|homepageURL|supportURL)(:[\w-]+)?(\s|$)",
+  r"^//\s*@(name|namespace|version|description|author|license|match|exclude-match|include|exclude|grant|connect|require|resource|icon|run-at|noframes|inject-into|sandbox|unwrap|downloadURL|updateURL|homepageURL|homepage|supportURL|source|website|tag|minGMVer|minFFVer|iconURL|icon64|icon64URL|defaulticon|compatible|antifeature|webRequest|top-level-await)(:[\w-]+)?(\s|$)",
   r"^#\s*ruff:", r"clippy::", r"rustfmt::|^//\s*rustfmt", r"^#(?:version|pragma|extension|define)\b",
-  r"^#\s*(?:syntax|escape|check)=", r"--!\s*(?:strict|native|nocheck)\b", r"^;\s*recipe-fp\b",
+  r"^#\s*(?:syntax|escape|check)=", r"--!\s*(?:strict|native|nocheck)\b", r"^;\s*(?:recipe-fp\b|nixpkgs:)",
 ]
 KEEP_MD = [r"^README(\.|$)", r"^README$", r"^AGENTS\.md$"]
 LEGAL_MD = [r"^LICEN[CS]E", r"^NOTICE", r"^PROVENANCE", r"^THIRD_PARTY"]
