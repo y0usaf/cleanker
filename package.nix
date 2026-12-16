@@ -410,6 +410,8 @@ cases = {
              'resource "a" "b" {\n  s = "http://x/#y"\n  h = <<EOF\n# keep heredoc\nEOF\n}\n'),
     "a.jsonc": ('// jsonc comment\n{\n  /* block */\n  "url": "https://example.com//x"\n}\n',
                 '{\n  "url": "https://example.com//x"\n}\n'),
+    "a.rs": ('struct S {\n    /// doc comment\n    pub field: i32,\n}\n',
+             'struct S {\n    pub field: i32,\n}\n'),
 }
 for fn, (src, _) in cases.items():
     with open(os.path.join(td, fn), "w", encoding="utf-8") as fh:
@@ -439,6 +441,7 @@ want = {
     "Dockerfile": '# syntax=docker/dockerfile:1\nFROM alpine\nRUN echo "http://x/#y"\n',
     "a.tf": 'resource "a" "b" {\n  s = "http://x/#y"\n  h = <<EOF\n# keep heredoc\nEOF\n}\n',
     "a.jsonc": '{\n  "url": "https://example.com//x"\n}\n',
+    "a.rs": 'struct S {\n    pub field: i32,\n}\n',
 }
 for fn, expected in want.items():
     got = open(os.path.join(td, fn), encoding="utf-8").read()

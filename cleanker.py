@@ -609,6 +609,8 @@ def strip_src(src, nodes, containers=()):
         if any(not (e <= a or b <= s) for a, b in covered): continue
         covered.append((s, e))
         rep = (n.get("replace") or "").encode()
+        if not rep:
+            while e > s and data[e - 1] in (10, 13): e -= 1
         i, j = span(s, e)
         if rep:
             if i == j:
